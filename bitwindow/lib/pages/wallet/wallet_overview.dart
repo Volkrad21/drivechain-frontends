@@ -273,6 +273,10 @@ class _TransactionTableState extends State<TransactionTable> {
                           alignment: Alignment.centerLeft,
                           onSort: () => onSort('amount'),
                         ),
+                        const SailTableHeaderCell(
+                          name: 'Actions',
+                          alignment: Alignment.centerLeft,
+                        ),
                       ],
                       rowBuilder: (context, row, selected) {
                         final entry = entries[row];
@@ -304,6 +308,18 @@ class _TransactionTableState extends State<TransactionTable> {
                             value: formattedAmount,
                             alignment: Alignment.centerLeft,
                             monospace: true,
+                          ),
+                          SailTableCell(
+                            value: '',
+                            alignment: Alignment.centerLeft,
+                            child: widget.model.canBumpFee(entry)
+                                ? SailButton(
+                                    label: 'Bump fee',
+                                    variant: ButtonVariant.secondary,
+                                    insideTable: true,
+                                    onPressed: () => widget.model.bumpFee(context, entry),
+                                  )
+                                : null,
                           ),
                         ];
                       },
@@ -347,9 +363,9 @@ class _TransactionTableState extends State<TransactionTable> {
                             },
                             child: SailText.primary12(entry.note.isEmpty ? 'Add Note' : 'Update Note'),
                           ),
-                          // RBF bump fee - only for unconfirmed Core wallet transactions
-                          if (isUnconfirmed && widget.model.isCoreWallet)
+                          if (widget.model.canBumpFee(entry))
                             SailMenuItem(
+                              closeOnSelect: false,
                               onSelected: () async {
                                 await widget.model.bumpFee(context, entry);
                               },
@@ -492,8 +508,9 @@ class OverviewViewModel extends BaseViewModel with ChangeTrackingMixin {
     return filteredTransactions;
   }
 
-  /// Electrum wallets cannot bump a fee, so the RBF menu item hides for them.
-  bool get isCoreWallet => !(_walletReader.activeWallet?.isElectrum ?? false);
+  bool canBumpFee(WalletTransaction tx) {
+    return tx.confirmationTime.height == 0 && tx.sentSatoshi > Int64.ZERO;
+  }
 
   String sortColumn = 'date';
   bool sortAscending = true;
@@ -621,9 +638,36 @@ class OverviewViewModel extends BaseViewModel with ChangeTrackingMixin {
   }
 
   Future<void> bumpFee(BuildContext context, WalletTransaction tx) async {
+    await showThemedDialog(
+      context: context,
+      builder: (context) => SailModal(
+        constraints: const BoxConstraints(maxWidth: 400),
+        child: SailCardEditValues(
+          title: 'Bump Fee (RBF)',
+          subtitle: 'Replace this unconfirmed transaction with one that pays your target fee rate.',
+          fields: [
+            EditField(name: 'Target fee rate (${activeTicker.feeRate})', currentValue: ''),
+          ],
+          onSave: (updatedFields) async {
+            final raw = updatedFields
+                .firstWhere((f) => f.name == 'Target fee rate (${activeTicker.feeRate})')
+                .currentValue;
+            await _broadcastReplacement(context, tx, raw);
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _broadcastReplacement(BuildContext context, WalletTransaction tx, String rawRate) async {
     final log = GetIt.I<Logger>();
 
     try {
+      final targetRate = int.tryParse(rawRate.trim());
+      if (targetRate == null || targetRate <= 0) {
+        throw Exception('Enter a positive fee rate in ${activeTicker.feeRate}');
+      }
+
       final walletId = _walletReader.activeWalletId;
       if (walletId == null) {
         throw Exception('No active wallet');
@@ -632,11 +676,14 @@ class OverviewViewModel extends BaseViewModel with ChangeTrackingMixin {
       final result = await _orchestratorWallet.bumpFee(
         walletId: walletId,
         txid: tx.txid,
+        newFeeRate: targetRate,
       );
 
       log.i('RBF transaction broadcast: ${result.newTxid} (replaced ${tx.txid})');
+      await _txProvider.fetch();
 
       if (context.mounted) {
+        Navigator.of(context).pop();
         showSailToast(context, 'Fee bumped! New txid: ${result.newTxid}');
       }
     } catch (e) {
@@ -854,3 +901,4 @@ class DateRangeFilterWidget extends StatelessWidget {
     );
   }
 }
+
