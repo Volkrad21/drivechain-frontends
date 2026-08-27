@@ -659,7 +659,11 @@ class OverviewViewModel extends BaseViewModel with ChangeTrackingMixin {
     );
   }
 
-  Future<void> _broadcastReplacement(BuildContext context, WalletTransaction tx, String rawRate) async {
+  Future<void> _broadcastReplacement(
+    BuildContext context,
+    WalletTransaction tx,
+    String rawRate,
+  ) async {
     final log = GetIt.I<Logger>();
 
     try {
