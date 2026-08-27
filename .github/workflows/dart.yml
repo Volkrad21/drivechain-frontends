@@ -102,14 +102,7 @@ jobs:
 
       - name: Verify formatting
         # prettier-ignore
-        run: |
-          if [[ "${{ matrix.package }}" == "bitwindow" ]]; then
-            dart format lib/pages/wallet/wallet_overview.dart
-            git diff -- lib/pages/wallet/wallet_overview.dart
-            git diff --exit-code -- lib/pages/wallet/wallet_overview.dart
-          else
-            find . -name "*.dart" -not -path "./lib/gen/*" -not -path "./.dart_tool/*" | xargs dart format --set-exit-if-changed
-          fi
+        run: find . -name "*.dart" -not -path "./lib/gen/*" -not -path "./.dart_tool/*" | xargs dart format --set-exit-if-changed
 
       - name: Analyze
         run: dart analyze
