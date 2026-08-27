@@ -1213,7 +1213,148 @@ func (p *ElectrumBackend) SignTransaction(ctx context.Context, walletID, rawHex 
 }
 
 func (p *ElectrumBackend) BumpFee(ctx context.Context, walletID, txid string, newFeeRate int64) (string, error) {
-	return "", errors.New("fee bumping is not supported for electrum wallets")
+	if err := p.requireElectrum(walletID); err != nil {
+		return "", err
+	}
+	if newFeeRate <= 0 {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("target fee rate must be positive"))
+	}
+
+	scan, err := p.scanWallet(ctx, walletID)
+	if err != nil {
+		return "", err
+	}
+	if scan.watchOnly {
+		return "", errors.New("watch-only electrum wallet cannot sign or send")
+	}
+	original, err := p.client.Tx(ctx, txid)
+	if err != nil {
+		return "", fmt.Errorf("fetch transaction: %w", err)
+	}
+	if original.Status.Confirmed {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("cannot bump a confirmed transaction"))
+	}
+	if original.Weight <= 0 {
+		return "", errors.New("transaction has no usable weight")
+	}
+	currentVsize := int64((original.Weight + 3) / 4)
+	if original.Fee >= newFeeRate*currentVsize {
+		return "", connect.NewError(connect.CodeInvalidArgument,
+			fmt.Errorf("target rate %d sat/vB does not exceed current fee rate", newFeeRate))
+	}
+
+	rawHex, err := p.client.TxHex(ctx, txid)
+	if err != nil {
+		return "", fmt.Errorf("fetch transaction hex: %w", err)
+	}
+	raw, err := hex.DecodeString(rawHex)
+	if err != nil {
+		return "", fmt.Errorf("decode transaction hex: %w", err)
+	}
+	var replacement wire.MsgTx
+	if err := replacement.Deserialize(bytes.NewReader(raw)); err != nil {
+		return "", fmt.Errorf("deserialize transaction: %w", err)
+	}
+	rbf := false
+	for _, in := range replacement.TxIn {
+		if in.Sequence < wire.MaxTxInSequenceNum-1 {
+			rbf = true
+		}
+		// SignTransactionLocal appends signatures; discard the originals first.
+		in.SignatureScript = nil
+		in.Witness = nil
+	}
+	if !rbf {
+		return "", connect.NewError(connect.CodeInvalidArgument, errors.New("transaction does not signal replace-by-fee"))
+	}
+	if len(original.Vin) != len(replacement.TxIn) || len(original.Vout) != len(replacement.TxOut) {
+		return "", errors.New("decoded transaction does not match raw transaction")
+	}
+
+	prevOuts := make(map[wire.OutPoint]PrevOut, len(replacement.TxIn))
+	var inputValue int64
+	for i, in := range replacement.TxIn {
+		prev := original.Vin[i].Prevout
+		if prev == nil {
+			return "", fmt.Errorf("input %d has no prevout", i)
+		}
+		if !scan.owns(prev.ScriptPubKeyAddress) {
+			return "", fmt.Errorf("input %d is not owned by this wallet", i)
+		}
+		prevOuts[in.PreviousOutPoint] = PrevOut{Address: prev.ScriptPubKeyAddress, AmountSats: prev.Value}
+		inputValue += prev.Value
+	}
+
+	// Prefer true change. If there is none, a wallet-owned self-send output is
+	// the only output safe to reduce without changing the recipient's payment.
+	reduceIndex := -1
+	for i, out := range original.Vout {
+		if a, ok := scan.byAddr[out.ScriptPubKeyAddress]; ok && a.change {
+			reduceIndex = i
+			break
+		}
+	}
+	if reduceIndex < 0 {
+		for i, out := range original.Vout {
+			if scan.owns(out.ScriptPubKeyAddress) {
+				reduceIndex = i
+				break
+			}
+		}
+	}
+	if reduceIndex < 0 {
+		return "", connect.NewError(connect.CodeInvalidArgument,
+			errors.New("transaction has no wallet-owned output to reduce"))
+	}
+
+	originalOutputValue := replacement.TxOut[reduceIndex].Value
+	minOutputValue := dustThreshold(addressKind(original.Vout[reduceIndex].ScriptPubKeyAddress, p.params()))
+	for attempt := 0; attempt < 3; attempt++ {
+		targetFee := newFeeRate * currentVsize
+		// Bitcoin Core's default incremental relay fee is 1 sat/vB. Paying at
+		// least this much over the original fee avoids constructing a replacement
+		// that meets the requested rate but is still rejected by BIP125 policy.
+		targetFee = max(targetFee, original.Fee+currentVsize)
+		delta := targetFee - original.Fee
+		if delta <= 0 {
+			return "", connect.NewError(connect.CodeInvalidArgument, errors.New("requested fee does not increase transaction fee"))
+		}
+		if originalOutputValue-delta < minOutputValue {
+			return "", connect.NewError(connect.CodeInvalidArgument,
+				errors.New("wallet-owned output is too small to pay the requested replacement fee"))
+		}
+		replacement.TxOut[reduceIndex].Value = originalOutputValue - delta
+
+		var unsigned bytes.Buffer
+		if err := replacement.Serialize(&unsigned); err != nil {
+			return "", fmt.Errorf("serialize replacement: %w", err)
+		}
+		signed, err := SignTransactionLocal(hex.EncodeToString(unsigned.Bytes()), prevOuts, scan.keys, p.params())
+		if err != nil {
+			return "", err
+		}
+		if !signed.Complete {
+			return "", errors.New("transaction signing incomplete")
+		}
+		signedRaw, err := hex.DecodeString(signed.Hex)
+		if err != nil {
+			return "", err
+		}
+		var signedTx wire.MsgTx
+		if err := signedTx.Deserialize(bytes.NewReader(signedRaw)); err != nil {
+			return "", err
+		}
+		actualVsize := int64(msgTxVsize(&signedTx))
+		actualFee := inputValue
+		for _, out := range signedTx.TxOut {
+			actualFee -= out.Value
+		}
+		if actualFee >= newFeeRate*actualVsize {
+			return p.client.Broadcast(ctx, signed.Hex)
+		}
+		currentVsize = actualVsize
+	}
+	return "", errors.New("could not construct replacement at the requested fee rate")
 }
 
 // CreateCpfp builds a child transaction that spends an unconfirmed wallet UTXO
@@ -2481,3 +2622,4 @@ func confsFor(status EsploraStatus, tip int) int {
 
 // estimateFeeSats approximates the fee for a P2WPKH tx with nIn inputs and
 // nOut outputs at feeRate sat/vB (~68 vB/input, ~31 vB/output, 11 vB base).
+
