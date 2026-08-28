@@ -2622,4 +2622,3 @@ func confsFor(status EsploraStatus, tip int) int {
 
 // estimateFeeSats approximates the fee for a P2WPKH tx with nIn inputs and
 // nOut outputs at feeRate sat/vB (~68 vB/input, ~31 vB/output, 11 vB base).
-

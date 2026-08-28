@@ -2458,4 +2458,3 @@ func TestElectrumRescanWalksTheFullGap(t *testing.T) {
 	}
 	require.Equal(t, int64(100_000), total, "a rescan must reach the far payment")
 }
-

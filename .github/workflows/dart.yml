@@ -127,4 +127,3 @@ jobs:
       - name: Build
         run: flutter build linux
         if: matrix.package != 'sail_ui' && matrix.package != 'sidechain_core'
-
