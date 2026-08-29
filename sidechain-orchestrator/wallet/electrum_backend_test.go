@@ -255,25 +255,28 @@ func TestElectrumBumpFeeReducesOwnedOutputAndSigns(t *testing.T) {
 		Sequence:         wire.MaxTxInSequenceNum - 2,
 	})
 	original.AddTxOut(wire.NewTxOut(50_000, destScript))
-	original.AddTxOut(wire.NewTxOut(149_000, ownedScript))
+	original.AddTxOut(wire.NewTxOut(149_900, ownedScript))
 	var raw bytes.Buffer
 	require.NoError(t, original.Serialize(&raw))
 
 	const txid = "2222222222222222222222222222222222222222222222222222222222222222"
 	fake.txByID[txid] = EsploraTx{
-		TxID: txid, Weight: 440, Fee: 1_000,
+		TxID: txid, Weight: 440, Fee: 100,
 		Vin: []EsploraVin{{
 			TxID: prevHash.String(), Vout: 0, Sequence: int64(wire.MaxTxInSequenceNum - 2),
 			Prevout: &EsploraVout{ScriptPubKeyAddress: addr, Value: 200_000},
 		}},
 		Vout: []EsploraVout{
 			{ScriptPubKeyAddress: dest, Value: 50_000},
-			{ScriptPubKeyAddress: addr, Value: 149_000},
+			{ScriptPubKeyAddress: addr, Value: 149_900},
 		},
 	}
 	fake.hexByID[txid] = hex.EncodeToString(raw.Bytes())
 
-	newTxID, err := p.BumpFee(ctx, w.ID, txid, 10)
+	// At 1 sat/vB the requested rate alone is not enough once signing makes
+	// the replacement larger. The final incremental-relay check must force a
+	// second sizing pass before broadcast.
+	newTxID, err := p.BumpFee(ctx, w.ID, txid, 1)
 	require.NoError(t, err)
 	assert.Equal(t, "broadcasttxid", newTxID)
 	require.Len(t, fake.broadcast, 1)
@@ -287,9 +290,20 @@ func TestElectrumBumpFeeReducesOwnedOutputAndSigns(t *testing.T) {
 	assert.NotEmpty(t, replacement.TxIn[0].Witness)
 	require.Len(t, replacement.TxOut, 2)
 	assert.Equal(t, int64(50_000), replacement.TxOut[0].Value, "recipient output must be preserved")
-	assert.Less(t, replacement.TxOut[1].Value, int64(149_000))
+	assert.Less(t, replacement.TxOut[1].Value, int64(149_900))
 	fee := int64(200_000) - replacement.TxOut[0].Value - replacement.TxOut[1].Value
-	assert.GreaterOrEqual(t, fee, int64(10*msgTxVsize(&replacement)))
+	actualVsize := int64(msgTxVsize(&replacement))
+	assert.GreaterOrEqual(t, fee, actualVsize)
+	assert.GreaterOrEqual(t, fee-100, actualVsize, "replacement must pay the incremental relay fee")
+
+	fake.broadcast = nil
+	mismatched := fake.txByID[txid]
+	mismatched.Vin[0].Vout = 1
+	fake.txByID[txid] = mismatched
+	_, err = p.BumpFee(ctx, w.ID, txid, 1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not match raw transaction outpoint")
+	assert.Empty(t, fake.broadcast)
 }
 
 func TestElectrumBumpFeeRejectsNonRBF(t *testing.T) {
@@ -2458,3 +2472,4 @@ func TestElectrumRescanWalksTheFullGap(t *testing.T) {
 	}
 	require.Equal(t, int64(100_000), total, "a rescan must reach the far payment")
 }
+
