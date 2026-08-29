@@ -22,6 +22,10 @@ import 'package:sidechain_core/rpcs/orchestrator_wallet_rpc.dart';
 // because the class extends ChangeNotifier, any subscribers
 // to this class will be notified of changes to new transactions
 class TransactionProvider extends ChangeNotifier implements NetworkScoped {
+  final Set<String> _walletPaidTransactionIds = <String>{};
+
+  bool walletPaidFee(String txid) => _walletPaidTransactionIds.contains(txid);
+
   @override
   Future<void> onNetworkChanged() async {
     clear();
@@ -108,6 +112,7 @@ class TransactionProvider extends ChangeNotifier implements NetworkScoped {
 
   void clear() {
     walletTransactions = [];
+    _walletPaidTransactionIds.clear();
     utxos = [];
     receiveAddresses = [];
     address = '';
@@ -154,6 +159,11 @@ class TransactionProvider extends ChangeNotifier implements NetworkScoped {
             final fetchedTransactions = await orchestratorWallet.listTransactions(
               walletId: walletId,
             );
+            _walletPaidTransactionIds
+              ..clear()
+              ..addAll(
+                fetchedTransactions.transactions.where((tx) => tx.category == 'send').map((tx) => tx.txid),
+              );
             final transactions = fetchedTransactions.transactions
                 .map(
                   (tx) => WalletTransaction(
@@ -345,3 +355,4 @@ class TransactionProvider extends ChangeNotifier implements NetworkScoped {
     super.dispose();
   }
 }
+
