@@ -1274,6 +1274,10 @@ func (p *ElectrumBackend) BumpFee(ctx context.Context, walletID, txid string, ne
 	prevOuts := make(map[wire.OutPoint]PrevOut, len(replacement.TxIn))
 	var inputValue int64
 	for i, in := range replacement.TxIn {
+		if original.Vin[i].TxID != in.PreviousOutPoint.Hash.String() ||
+			original.Vin[i].Vout != int(in.PreviousOutPoint.Index) {
+			return "", fmt.Errorf("input %d does not match raw transaction outpoint", i)
+		}
 		prev := original.Vin[i].Prevout
 		if prev == nil {
 			return "", fmt.Errorf("input %d has no prevout", i)
@@ -1295,11 +1299,19 @@ func (p *ElectrumBackend) BumpFee(ctx context.Context, walletID, txid string, ne
 		}
 	}
 	if reduceIndex < 0 {
+		ownedOutput := -1
+		ownedOutputCount := 0
 		for i, out := range original.Vout {
 			if scan.owns(out.ScriptPubKeyAddress) {
-				reduceIndex = i
-				break
+				ownedOutput = i
+				ownedOutputCount++
 			}
+		}
+		if ownedOutputCount == 1 {
+			reduceIndex = ownedOutput
+		} else if ownedOutputCount > 1 {
+			return "", connect.NewError(connect.CodeInvalidArgument,
+				errors.New("transaction has multiple wallet-owned outputs and no identifiable change output"))
 		}
 	}
 	if reduceIndex < 0 {
@@ -1349,7 +1361,9 @@ func (p *ElectrumBackend) BumpFee(ctx context.Context, walletID, txid string, ne
 		for _, out := range signedTx.TxOut {
 			actualFee -= out.Value
 		}
-		if actualFee >= newFeeRate*actualVsize {
+		meetsTargetRate := actualFee >= newFeeRate*actualVsize
+		meetsIncrementalRelay := actualFee >= original.Fee+actualVsize
+		if meetsTargetRate && meetsIncrementalRelay {
 			return p.client.Broadcast(ctx, signed.Hex)
 		}
 		currentVsize = actualVsize
@@ -2622,3 +2636,4 @@ func confsFor(status EsploraStatus, tip int) int {
 
 // estimateFeeSats approximates the fee for a P2WPKH tx with nIn inputs and
 // nOut outputs at feeRate sat/vB (~68 vB/input, ~31 vB/output, 11 vB base).
+
