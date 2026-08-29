@@ -509,7 +509,7 @@ class OverviewViewModel extends BaseViewModel with ChangeTrackingMixin {
   }
 
   bool canBumpFee(WalletTransaction tx) {
-    return tx.confirmationTime.height == 0 && (tx.sentSatoshi > Int64.ZERO || tx.feeSats > Int64.ZERO);
+    return tx.confirmationTime.height == 0 && _txProvider.walletPaidFee(tx.txid);
   }
 
   String sortColumn = 'date';
@@ -905,3 +905,4 @@ class DateRangeFilterWidget extends StatelessWidget {
     );
   }
 }
+
