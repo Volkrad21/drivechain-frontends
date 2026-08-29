@@ -16,6 +16,7 @@ import (
 	"github.com/btcsuite/btcd/btcutil"
 	"github.com/btcsuite/btcd/btcutil/hdkeychain"
 	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/btcsuite/btcd/chaincfg/chainhash"
 	"github.com/btcsuite/btcd/txscript"
 	"github.com/btcsuite/btcd/wire"
 	"github.com/rs/zerolog"
@@ -227,6 +228,112 @@ func TestElectrumSendBuildsSignsBroadcasts(t *testing.T) {
 	assert.Equal(t, int64(50_000), tx.TxOut[0].Value)
 	// A normal send carries no replay locktime.
 	assert.Zero(t, tx.LockTime)
+}
+
+func TestElectrumBumpFeeReducesOwnedOutputAndSigns(t *testing.T) {
+	p, fake, w, addr := newElectrumFixture(t)
+	ctx := context.Background()
+
+	fake.stats[addr] = EsploraAddressStats{
+		Address: addr, MempoolStats: EsploraTxoStats{FundedTxoCount: 1, FundedTxoSum: 149_000, TxCount: 1},
+	}
+	prevHash, err := chainhash.NewHashFromStr("1111111111111111111111111111111111111111111111111111111111111111")
+	require.NoError(t, err)
+	dest := "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
+	destAddr, err := btcutil.DecodeAddress(dest, &chaincfg.SigNetParams)
+	require.NoError(t, err)
+	destScript, err := txscript.PayToAddrScript(destAddr)
+	require.NoError(t, err)
+	ownedAddr, err := btcutil.DecodeAddress(addr, &chaincfg.SigNetParams)
+	require.NoError(t, err)
+	ownedScript, err := txscript.PayToAddrScript(ownedAddr)
+	require.NoError(t, err)
+
+	original := wire.NewMsgTx(2)
+	original.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{Hash: *prevHash, Index: 0},
+		Sequence:         wire.MaxTxInSequenceNum - 2,
+	})
+	original.AddTxOut(wire.NewTxOut(50_000, destScript))
+	original.AddTxOut(wire.NewTxOut(149_900, ownedScript))
+	var raw bytes.Buffer
+	require.NoError(t, original.Serialize(&raw))
+
+	const txid = "2222222222222222222222222222222222222222222222222222222222222222"
+	fake.txByID[txid] = EsploraTx{
+		TxID: txid, Weight: 440, Fee: 100,
+		Vin: []EsploraVin{{
+			TxID: prevHash.String(), Vout: 0, Sequence: int64(wire.MaxTxInSequenceNum - 2),
+			Prevout: &EsploraVout{ScriptPubKeyAddress: addr, Value: 200_000},
+		}},
+		Vout: []EsploraVout{
+			{ScriptPubKeyAddress: dest, Value: 50_000},
+			{ScriptPubKeyAddress: addr, Value: 149_900},
+		},
+	}
+	fake.hexByID[txid] = hex.EncodeToString(raw.Bytes())
+
+	// At 1 sat/vB the requested rate alone is not enough once signing makes
+	// the replacement larger. The final incremental-relay check must force a
+	// second sizing pass before broadcast.
+	newTxID, err := p.BumpFee(ctx, w.ID, txid, 1)
+	require.NoError(t, err)
+	assert.Equal(t, "broadcasttxid", newTxID)
+	require.Len(t, fake.broadcast, 1)
+
+	signedRaw, err := hex.DecodeString(fake.broadcast[0])
+	require.NoError(t, err)
+	var replacement wire.MsgTx
+	require.NoError(t, replacement.Deserialize(bytes.NewReader(signedRaw)))
+	require.Len(t, replacement.TxIn, 1)
+	assert.Equal(t, original.TxIn[0].PreviousOutPoint, replacement.TxIn[0].PreviousOutPoint)
+	assert.NotEmpty(t, replacement.TxIn[0].Witness)
+	require.Len(t, replacement.TxOut, 2)
+	assert.Equal(t, int64(50_000), replacement.TxOut[0].Value, "recipient output must be preserved")
+	assert.Less(t, replacement.TxOut[1].Value, int64(149_900))
+	fee := int64(200_000) - replacement.TxOut[0].Value - replacement.TxOut[1].Value
+	actualVsize := int64(msgTxVsize(&replacement))
+	assert.GreaterOrEqual(t, fee, actualVsize)
+	assert.GreaterOrEqual(t, fee-100, actualVsize, "replacement must pay the incremental relay fee")
+
+	fake.broadcast = nil
+	mismatched := fake.txByID[txid]
+	mismatched.Vin[0].Vout = 1
+	fake.txByID[txid] = mismatched
+	_, err = p.BumpFee(ctx, w.ID, txid, 1)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not match raw transaction outpoint")
+	assert.Empty(t, fake.broadcast)
+}
+
+func TestElectrumBumpFeeRejectsNonRBF(t *testing.T) {
+	p, fake, w, addr := newElectrumFixture(t)
+	fake.stats[addr] = EsploraAddressStats{Address: addr, MempoolStats: EsploraTxoStats{TxCount: 1}}
+
+	prevHash, err := chainhash.NewHashFromStr("1111111111111111111111111111111111111111111111111111111111111111")
+	require.NoError(t, err)
+	original := wire.NewMsgTx(2)
+	original.AddTxIn(&wire.TxIn{PreviousOutPoint: wire.OutPoint{Hash: *prevHash}, Sequence: wire.MaxTxInSequenceNum})
+	ownedAddr, err := btcutil.DecodeAddress(addr, &chaincfg.SigNetParams)
+	require.NoError(t, err)
+	ownedScript, err := txscript.PayToAddrScript(ownedAddr)
+	require.NoError(t, err)
+	original.AddTxOut(wire.NewTxOut(99_000, ownedScript))
+	var raw bytes.Buffer
+	require.NoError(t, original.Serialize(&raw))
+
+	const txid = "3333333333333333333333333333333333333333333333333333333333333333"
+	fake.txByID[txid] = EsploraTx{
+		TxID: txid, Weight: 400, Fee: 1_000,
+		Vin:  []EsploraVin{{Prevout: &EsploraVout{ScriptPubKeyAddress: addr, Value: 100_000}}},
+		Vout: []EsploraVout{{ScriptPubKeyAddress: addr, Value: 99_000}},
+	}
+	fake.hexByID[txid] = hex.EncodeToString(raw.Bytes())
+
+	_, err = p.BumpFee(context.Background(), w.ID, txid, 20)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not signal replace-by-fee")
+	assert.Empty(t, fake.broadcast)
 }
 
 // TestElectrumSendReplayProtect drives the real Electrum send path with replay
@@ -2365,3 +2472,4 @@ func TestElectrumRescanWalksTheFullGap(t *testing.T) {
 	}
 	require.Equal(t, int64(100_000), total, "a rescan must reach the far payment")
 }
+
