@@ -254,7 +254,7 @@ class RecipientFields extends StatelessWidget {
   final List<AddressBookEntry> addressBookEntries;
   final AddressBookEntry? selectedEntry;
   final ValueChanged<AddressBookEntry?> onAddressSelected;
-  final Future<void> Function(int index) onUseAvailableBalance;
+  final Future<void> Function(BuildContext context, int index) onUseAvailableBalance;
   final bool subtractFee;
   final bool canSubtractFee;
   final ValueChanged<bool> onSubtractFeeChanged;
@@ -335,7 +335,7 @@ class RecipientFields extends StatelessWidget {
           suffixWidget: SailButton(
             label: 'MAX',
             variant: ButtonVariant.link,
-            onPressed: () async => onUseAvailableBalance(index),
+            onPressed: () async => onUseAvailableBalance(context, index),
             padding: EdgeInsets.zero,
           ),
         ),
@@ -382,7 +382,7 @@ class PayFromCard extends ViewModelWidget<SendPageViewModel> {
     return SailCard(
       title: 'Pay From',
       child: UTXOSelector(
-        allUtxos: viewModel.allUtxos,
+        allUtxos: viewModel.spendableUtxos,
         selectedUtxos: viewModel.selectedUtxos,
         onSelectionChanged: viewModel.onSelectionChanged,
       ),
@@ -574,8 +574,13 @@ class SendPageViewModel extends BaseViewModel {
     },
   );
 
+  List<UnspentOutput> get immatureUtxos => allUtxos.where(transactionsProvider.isImmatureCoinbase).toList();
+
+  List<UnspentOutput> get spendableUtxos => allUtxos.where((u) => !transactionsProvider.isImmatureCoinbase(u)).toList();
+
   /// Available UTXOs (excluding frozen) for automatic selection
-  List<UnspentOutput> get availableUtxos => allUtxos.where((u) => !coinSelectionProvider.isFrozen(u.output)).toList();
+  List<UnspentOutput> get availableUtxos =>
+      spendableUtxos.where((u) => !coinSelectionProvider.isFrozen(u.output)).toList();
 
   /// Frozen outpoints
   Set<String> get frozenOutpoints => coinSelectionProvider.frozenOutpoints;
@@ -675,7 +680,7 @@ class SendPageViewModel extends BaseViewModel {
   }
 
   Future<void> _clearStaleSelectedUTXOs() async {
-    final justFromWallet = allUtxos.where((u) => selectedUtxos.contains(u)).toList();
+    final justFromWallet = spendableUtxos.where((u) => selectedUtxos.contains(u)).toList();
     if (justFromWallet.length != selectedUtxos.length) {
       selectedUtxos = justFromWallet;
     }
@@ -709,13 +714,13 @@ class SendPageViewModel extends BaseViewModel {
     super.dispose();
   }
 
-  Future<void> onUseAvailableBalance(int index) async {
+  Future<void> onUseAvailableBalance(BuildContext context, int index) async {
     try {
       // never send more than their max selected amount
       double availableAmount = satoshiToBTC(selectedUtxos.fold(0, (sum, utxo) => sum + utxo.valueSats.toInt()));
       if (availableAmount == 0) {
         // if sum of all selected utxos, none are selected! defer to their balance
-        availableAmount = balanceProvider.balance;
+        availableAmount = satoshiToBTC(spendableUtxos.fold(0, (sum, utxo) => sum + utxo.valueSats.toInt()));
       }
 
       // 1. Sum up the amounts of all recipients except the one at 'index'
@@ -751,6 +756,36 @@ class SendPageViewModel extends BaseViewModel {
       }
 
       notifyListeners();
+
+      if (context.mounted) {
+        final excludedSats = immatureUtxos.fold<int>(0, (sum, utxo) => sum + utxo.valueSats.toInt());
+        await showThemedDialog<void>(
+          context: context,
+          builder: (context) => SailModal(
+            constraints: const BoxConstraints(maxWidth: 440),
+            child: SailCard(
+              title: 'Maximum spendable ${activeTicker.symbol}',
+              subtitle: 'Immature mining rewards are excluded until they can be spent.',
+              child: SailColumn(
+                spacing: SailStyleValues.padding16,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SailText.primary15('${formatBitcoin(remaining)} ${activeTicker.symbol} can be sent'),
+                  SailText.secondary13(
+                    '${immatureUtxos.length} immature UTXO(s) excluded '
+                    '(${formatBitcoin(satoshiToBTC(excludedSats))} ${activeTicker.symbol})',
+                  ),
+                  SailButton(
+                    label: 'OK',
+                    onPressed: () async => Navigator.of(context).pop(),
+                    variant: ButtonVariant.primary,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
     } catch (error) {
       log.e('Error calculating available balance: $error');
       setError(error.toString());
@@ -1092,7 +1127,7 @@ class SendPageViewModel extends BaseViewModel {
   }
 
   void onSelectionChanged(List<UnspentOutput> selected) {
-    final justFromWallet = allUtxos.where((u) => selected.contains(u)).toList();
+    final justFromWallet = spendableUtxos.where((u) => selected.contains(u)).toList();
     selectedUtxos = List.from(justFromWallet);
     notifyListeners();
   }
@@ -1364,3 +1399,4 @@ class _SaveToAddressBookDialogState extends State<_SaveToAddressBookDialog> {
     );
   }
 }
+
