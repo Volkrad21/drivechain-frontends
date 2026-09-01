@@ -177,6 +177,31 @@ func TestElectrumBalanceAndUnspent(t *testing.T) {
 	assert.Equal(t, 11, utxos[0].Confirmations) // tip 110 - 100 + 1
 }
 
+func TestCoinbaseUTXOMaturity(t *testing.T) {
+	const txid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	coinbase := EsploraTx{TxID: txid, Vin: []EsploraVin{{IsCoinbase: true}}}
+	scan := &electrumScan{addrs: []scannedAddr{{txs: []EsploraTx{coinbase}}}}
+	utxo := EsploraUTXO{
+		TxID: txid,
+		Status: EsploraStatus{
+			Confirmed:   true,
+			BlockHeight: 101,
+		},
+	}
+
+	assert.False(t, coinbaseUTXOMature(scan, utxo, 199, 100), "99 confirmations must remain excluded")
+	assert.True(t, coinbaseUTXOMature(scan, utxo, 200, 100), "100 confirmations must be spendable")
+
+	rows := walletRowsForTx(EsploraTx{
+		TxID:   txid,
+		Vin:    coinbase.Vin,
+		Vout:   []EsploraVout{{ScriptPubKeyAddress: "mine", Value: 50_000}},
+		Status: utxo.Status,
+	}, &electrumScan{byAddr: map[string]scannedAddr{"mine": {address: "mine"}}}, 199, 100)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "immature", rows[0].Category)
+}
+
 func TestElectrumNextReceiveSkipsUsed(t *testing.T) {
 	p, fake, w, addr := newElectrumFixture(t)
 	fake.stats[addr] = EsploraAddressStats{Address: addr, ChainStats: EsploraTxoStats{TxCount: 1}}
@@ -2881,3 +2906,4 @@ func TestElectrumBumpFeeWritesOneHistoryRowPerAddress(t *testing.T) {
 		}
 	}
 }
+
