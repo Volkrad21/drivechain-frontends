@@ -19,9 +19,16 @@ import 'package:sidechain_core/rpcs/bitwindow_api.dart';
 import 'package:sidechain_core/rpcs/orchestrator_rpc.dart';
 import 'package:sidechain_core/rpcs/orchestrator_wallet_rpc.dart';
 
+bool isImmatureCoinbaseOutput(UnspentOutput utxo, Set<String> immatureTxids) =>
+    immatureTxids.contains(utxo.output.split(':').first);
+
 // because the class extends ChangeNotifier, any subscribers
 // to this class will be notified of changes to new transactions
 class TransactionProvider extends ChangeNotifier implements NetworkScoped {
+  final Set<String> immatureCoinbaseTxids = <String>{};
+
+  bool isImmatureCoinbase(UnspentOutput utxo) => isImmatureCoinbaseOutput(utxo, immatureCoinbaseTxids);
+
   @override
   Future<void> onNetworkChanged() async {
     clear();
@@ -108,6 +115,7 @@ class TransactionProvider extends ChangeNotifier implements NetworkScoped {
 
   void clear() {
     walletTransactions = [];
+    immatureCoinbaseTxids.clear();
     utxos = [];
     receiveAddresses = [];
     address = '';
@@ -154,6 +162,9 @@ class TransactionProvider extends ChangeNotifier implements NetworkScoped {
             final fetchedTransactions = await orchestratorWallet.listTransactions(
               walletId: walletId,
             );
+            immatureCoinbaseTxids
+              ..clear()
+              ..addAll(fetchedTransactions.transactions.where((tx) => tx.category == 'immature').map((tx) => tx.txid));
             final transactions = fetchedTransactions.transactions
                 .map(
                   (tx) => WalletTransaction(
@@ -346,3 +357,4 @@ class TransactionProvider extends ChangeNotifier implements NetworkScoped {
     super.dispose();
   }
 }
+

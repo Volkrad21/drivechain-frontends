@@ -287,6 +287,7 @@ func (p *ElectrumBackend) ListUnspent(ctx context.Context, walletID string) ([]U
 	}
 	out := lo.FlatMap(scan.addrs, func(a scannedAddr, _ int) []UTXO {
 		return lo.Map(a.utxos, func(u EsploraUTXO, _ int) UTXO {
+			mature := coinbaseUTXOMature(scan, u, tip, int(p.params().CoinbaseMaturity))
 			return UTXO{
 				TxID:          u.TxID,
 				Vout:          u.Vout,
@@ -296,7 +297,7 @@ func (p *ElectrumBackend) ListUnspent(ctx context.Context, walletID string) ([]U
 				BlockHeight:   heightFor(u.Status),
 				// Watch-only wallets hold no keys, so their coins are solvable
 				// (we know the script) but not spendable.
-				Spendable:  !scan.watchOnly,
+				Spendable:  !scan.watchOnly && mature,
 				Solvable:   true,
 				ReceivedAt: u.Status.BlockTime,
 				HDPath:     a.hdPath,
@@ -337,7 +338,7 @@ func (p *ElectrumBackend) ListTransactionsRange(ctx context.Context, walletID st
 	txByID := lo.KeyBy(allTxs, func(tx EsploraTx) string { return tx.TxID })
 
 	rows := lo.FlatMap(lo.Values(txByID), func(tx EsploraTx, _ int) []WalletTransaction {
-		return walletRowsForTx(tx, scan, tip)
+		return walletRowsForTx(tx, scan, tip, int(p.params().CoinbaseMaturity))
 	})
 
 	// Newest first, matching Core's listtransactions default ordering after
@@ -919,7 +920,11 @@ func (p *ElectrumBackend) buildSendPSBT(ctx context.Context, walletID string, sc
 	}
 	outputs, totalOutSats := buildSendOutputs(req)
 
-	pool := p.spendableUTXOs(scan)
+	tip, err := p.client.TipHeight(ctx)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("read chain tip for coin maturity: %w", err)
+	}
+	pool := p.spendableUTXOs(scan, tip)
 
 	// External (non-wallet) inputs — e.g. an anyone-can-spend sidechain CTIP —
 	// contribute their value toward the outputs but are not signed by us. Their
@@ -1616,7 +1621,11 @@ func (p *ElectrumBackend) CreateCpfp(ctx context.Context, walletID string, req C
 		return "", errors.New("watch-only electrum wallet cannot sign or send")
 	}
 
-	parentUTXO, ok := findUTXO(p.spendableUTXOs(scan), req.ParentTxID, req.ParentVout)
+	tip, err := p.client.TipHeight(ctx)
+	if err != nil {
+		return "", fmt.Errorf("read chain tip for coin maturity: %w", err)
+	}
+	parentUTXO, ok := findUTXO(p.spendableUTXOs(scan, tip), req.ParentTxID, req.ParentVout)
 	if !ok {
 		return "", connect.NewError(connect.CodeInvalidArgument,
 			fmt.Errorf("outpoint %s:%d is not a spendable wallet UTXO", req.ParentTxID, req.ParentVout))
@@ -2724,10 +2733,11 @@ type electrumUTXO struct {
 	address    string
 	amountSats int64
 	confirmed  bool
+	status     EsploraStatus
 }
 
-func (p *ElectrumBackend) spendableUTXOs(scan *electrumScan) []electrumUTXO {
-	return lo.FlatMap(scan.addrs, func(a scannedAddr, _ int) []electrumUTXO {
+func (p *ElectrumBackend) spendableUTXOs(scan *electrumScan, tip int) []electrumUTXO {
+	pool := lo.FlatMap(scan.addrs, func(a scannedAddr, _ int) []electrumUTXO {
 		return lo.Map(a.utxos, func(u EsploraUTXO, _ int) electrumUTXO {
 			return electrumUTXO{
 				txid:       u.TxID,
@@ -2735,9 +2745,26 @@ func (p *ElectrumBackend) spendableUTXOs(scan *electrumScan) []electrumUTXO {
 				address:    a.address,
 				amountSats: u.Value,
 				confirmed:  u.Status.Confirmed,
+				status:     u.Status,
 			}
 		})
 	})
+	return lo.Filter(pool, func(u electrumUTXO, _ int) bool {
+		return coinbaseUTXOMature(scan, EsploraUTXO{TxID: u.txid, Vout: u.vout, Status: u.status}, tip,
+			int(p.params().CoinbaseMaturity))
+	})
+}
+
+func coinbaseUTXOMature(scan *electrumScan, utxo EsploraUTXO, tip, maturity int) bool {
+	for _, a := range scan.addrs {
+		for _, tx := range a.txs {
+			if tx.TxID != utxo.TxID || len(tx.Vin) == 0 || !tx.Vin[0].IsCoinbase {
+				continue
+			}
+			return confsFor(utxo.Status, tip) >= maturity
+		}
+	}
+	return true
 }
 
 func findUTXO(pool []electrumUTXO, txid string, vout int) (electrumUTXO, bool) {
@@ -2766,7 +2793,7 @@ func walletFlow(tx EsploraTx, scan *electrumScan) (ownIn, ownOut int64) {
 // walletRowsForTx maps one Esplora tx to listtransactions-style rows: a send
 // row per external destination when the wallet funded any input, otherwise a
 // receive row per output paying the wallet.
-func walletRowsForTx(tx EsploraTx, scan *electrumScan, tip int) []WalletTransaction {
+func walletRowsForTx(tx EsploraTx, scan *electrumScan, tip, coinbaseMaturity int) []WalletTransaction {
 	ownIn, _ := walletFlow(tx, scan)
 	confs := confsFor(tx.Status, tip)
 	var rows []WalletTransaction
@@ -2818,9 +2845,16 @@ func walletRowsForTx(tx EsploraTx, scan *electrumScan, tip int) []WalletTransact
 		if !scan.owns(vout.ScriptPubKeyAddress) {
 			continue
 		}
+		category := "receive"
+		if len(tx.Vin) > 0 && tx.Vin[0].IsCoinbase {
+			category = "generate"
+			if confs < coinbaseMaturity {
+				category = "immature"
+			}
+		}
 		rows = append(rows, WalletTransaction{
 			Address:       vout.ScriptPubKeyAddress,
-			Category:      "receive",
+			Category:      category,
 			Amount:        float64(vout.Value) / 1e8,
 			Vout:          n,
 			Confirmations: confs,
@@ -2890,3 +2924,4 @@ func confsFor(status EsploraStatus, tip int) int {
 
 // estimateFeeSats approximates the fee for a P2WPKH tx with nIn inputs and
 // nOut outputs at feeRate sat/vB (~68 vB/input, ~31 vB/output, 11 vB base).
+
